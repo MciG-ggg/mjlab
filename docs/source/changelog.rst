@@ -8,6 +8,9 @@ Upcoming version (not yet released)
 Added
 ^^^^^
 
+- Added a lightweight SO-101 pick-cube manipulation task,
+  ``Mjlab-PickCube-SO101``, with a real-mesh SO-101 follower asset for
+  tutorial teacher training.
 - Added ``BuiltinDcMotorActuator``, a native MuJoCo ``<dcmotor>`` wrapper.
   Supports voltage / position / velocity input modes with back-EMF,
   configurable motor constants, and optional integral, slew, inductance,
