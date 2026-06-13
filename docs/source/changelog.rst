@@ -11,8 +11,9 @@ Added
 - Added a lightweight SO-101 pick-cube manipulation task,
   ``Mjlab-PickCube-SO101``, with a real-mesh SO-101 follower asset for
   tutorial teacher training.
-- Added a ``train-sac`` entry point for lightweight Torch SAC experiments on
-  MJLab vector environments.
+- Added an experimental ``train-sac`` entry point for lightweight Torch SAC
+  experiments on MJLab vector environments. This is a fork-local tutorial
+  runner; upstream MJLab's native training path remains rsl_rl on-policy/PPO.
 - Added SO-101 pick-cube curriculum shaping, gripper-cube contact rewards, and
   primitive jaw pads to stabilize early grasp exploration.
 - Added ``BuiltinDcMotorActuator``, a native MuJoCo ``<dcmotor>`` wrapper.

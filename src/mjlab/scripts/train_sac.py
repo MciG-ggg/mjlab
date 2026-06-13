@@ -1,4 +1,9 @@
-"""Script to train an off-policy SAC agent on MJLab vector environments."""
+"""Experimental lightweight SAC trainer for MJLab vector environments.
+
+Upstream MJLab trains through the rsl_rl on-policy/PPO path. This script is a
+fork-local tutorial runner for SO-101 SAC experiments, not a general MJLab
+algorithm backend.
+"""
 
 from __future__ import annotations
 
