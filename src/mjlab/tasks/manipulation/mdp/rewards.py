@@ -6,6 +6,7 @@ import torch
 
 from mjlab.entity import Entity
 from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.sensor import ContactSensor
 from mjlab.tasks.manipulation.mdp.commands import (
   LiftingCommand,
   MultiCubeLiftingCommand,
@@ -15,6 +16,35 @@ if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
+
+
+def _contact_found(sensor: ContactSensor, force_threshold: float) -> torch.Tensor:
+  """Return per-primary contact flags for a contact sensor."""
+  data = sensor.data
+  if data.force_history is not None:
+    force_mag = torch.norm(data.force_history, dim=-1)
+    return (force_mag > force_threshold).any(dim=-1)
+  if data.force is not None:
+    force_mag = torch.norm(data.force, dim=-1)
+    return force_mag > force_threshold
+  assert data.found is not None
+  return data.found > 0
+
+
+def _two_jaw_contact(sensor: ContactSensor, force_threshold: float) -> torch.Tensor:
+  contact = _contact_found(sensor, force_threshold)
+  primary_names = sensor.primary_names
+  fixed_ids = [
+    i for i, name in enumerate(primary_names) if name.startswith("fixed_jaw")
+  ]
+  moving_ids = [
+    i for i, name in enumerate(primary_names) if name.startswith("moving_jaw")
+  ]
+  if fixed_ids and moving_ids:
+    fixed = contact[:, fixed_ids].any(dim=-1)
+    moving = contact[:, moving_ids].any(dim=-1)
+    return fixed & moving
+  return contact.any(dim=-1)
 
 
 def staged_position_reward(
@@ -54,6 +84,68 @@ def bring_object_reward(
     torch.square(command.target_pos - obj.data.root_link_pos_w), dim=-1
   )
   return torch.exp(-position_error / std**2)
+
+
+def gripper_object_contact_reward(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  require_both_jaws: bool = True,
+  force_threshold: float = 1.0e-4,
+) -> torch.Tensor:
+  """Reward stable jaw-object contact.
+
+  If the sensor resolves fixed and moving jaw primaries, ``require_both_jaws``
+  grants reward only when both sides touch the object. This follows the
+  pick-101-style idea of rewarding a real grasp signal before lift progress.
+  """
+  sensor: ContactSensor = env.scene[sensor_name]
+  if require_both_jaws:
+    return _two_jaw_contact(sensor, force_threshold).float()
+  return _contact_found(sensor, force_threshold).any(dim=-1).float()
+
+
+def object_lift_height_reward(
+  env: ManagerBasedRlEnv,
+  object_name: str,
+  min_height: float = 0.02,
+  target_height: float = 0.16,
+) -> torch.Tensor:
+  """Linear lift-progress reward from tabletop height to target height."""
+  obj: Entity = env.scene[object_name]
+  height = obj.data.root_link_pos_w[:, 2]
+  denom = max(target_height - min_height, 1.0e-6)
+  return ((height - min_height) / denom).clamp(0.0, 1.0)
+
+
+def grasped_lift_height_reward(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  object_name: str,
+  min_height: float = 0.02,
+  target_height: float = 0.16,
+  force_threshold: float = 1.0e-4,
+) -> torch.Tensor:
+  """Lift progress gated by two-sided jaw contact."""
+  grasped = _two_jaw_contact(env.scene[sensor_name], force_threshold).float()
+  lift = object_lift_height_reward(
+    env,
+    object_name=object_name,
+    min_height=min_height,
+    target_height=target_height,
+  )
+  return grasped * lift
+
+
+def object_below_height_penalty(
+  env: ManagerBasedRlEnv,
+  object_name: str,
+  min_height: float = 0.018,
+  margin: float = 0.02,
+) -> torch.Tensor:
+  """Penalty magnitude when the object is pushed below its expected rest height."""
+  obj: Entity = env.scene[object_name]
+  height = obj.data.root_link_pos_w[:, 2]
+  return ((min_height - height).clamp_min(0.0) / max(margin, 1.0e-6)).square()
 
 
 def multi_cube_staged_position_reward(

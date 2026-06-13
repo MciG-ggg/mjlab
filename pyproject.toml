@@ -58,6 +58,7 @@ dependencies = [
 
 [project.scripts]
 train = "mjlab.scripts.train:main"
+train-sac = "mjlab.scripts.train_sac:main"
 play = "mjlab.scripts.play:main"
 demo = "mjlab.scripts.demo:main"
 list-envs = "mjlab.scripts.list_envs:main"

@@ -54,21 +54,22 @@ ARTICULATION = EntityArticulationInfoCfg(
 # Use the same real SO-101 mesh geometry for visual rendering and collisions so
 # training, evaluation, and play mode see the same robot shape.
 MESH_COLLISION = CollisionCfg(
-  geom_names_expr=(".*_collision",),
+  geom_names_expr=(".*_collision", "(fixed_jaw|moving_jaw)_pad"),
   condim={
-    "(fixed_jaw|moving_jaw)_collision": 6,
+    "(fixed_jaw|moving_jaw)(_collision|_pad)": 6,
     ".*_collision": 3,
   },
   friction={
     "fixed_jaw_collision": (1.0, 5.0e-3, 5.0e-4),
     "moving_jaw_collision": (1.0, 5.0e-3, 5.0e-4),
+    "(fixed_jaw|moving_jaw)_pad": (1.2, 5.0e-3, 5.0e-4),
     ".*_collision": (0.8, 5.0e-3, 1.0e-4),
   },
   solref={
-    "(fixed_jaw|moving_jaw)_collision": (0.01, 1.0),
+    "(fixed_jaw|moving_jaw)(_collision|_pad)": (0.008, 1.0),
   },
   priority={
-    "(fixed_jaw|moving_jaw)_collision": 1,
+    "(fixed_jaw|moving_jaw)(_collision|_pad)": 1,
     ".*_collision": 0,
   },
 )

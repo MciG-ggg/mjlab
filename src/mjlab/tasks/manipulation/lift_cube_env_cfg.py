@@ -186,6 +186,7 @@ def make_lift_cube_env_cfg() -> ManagerBasedRlEnvCfg:
         "asset_cfg": SceneEntityCfg("robot", joint_names=(".*",)),
       },
     ),
+    "termination_penalty": RewardTermCfg(func=mdp.is_terminated, weight=-250.0),
   }
 
   terminations = {

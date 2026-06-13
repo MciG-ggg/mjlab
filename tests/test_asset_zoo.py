@@ -27,6 +27,7 @@ def test_so101_uses_mesh_visuals_and_collisions() -> None:
   """SO-101 should train and play with the same real mesh geometry."""
   model = Entity(get_so101_robot_cfg()).compile()
   mesh_type = int(mujoco.mjtGeom.mjGEOM_MESH)
+  box_type = int(mujoco.mjtGeom.mjGEOM_BOX)
 
   visual_ids = [
     geom_id
@@ -54,3 +55,11 @@ def test_so101_uses_mesh_visuals_and_collisions() -> None:
   assert all(int(model.geom_dataid[geom_id]) >= 0 for geom_id in visual_ids)
   assert all(int(model.geom_type[geom_id]) == mesh_type for geom_id in collision_ids)
   assert all(int(model.geom_dataid[geom_id]) >= 0 for geom_id in collision_ids)
+
+  pad_ids = [
+    mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+    for name in ("fixed_jaw_pad", "moving_jaw_pad")
+  ]
+  assert all(geom_id >= 0 for geom_id in pad_ids)
+  assert all(int(model.geom_type[geom_id]) == box_type for geom_id in pad_ids)
+  assert all(int(model.geom_condim[geom_id]) == 6 for geom_id in pad_ids)

@@ -31,6 +31,17 @@ class TerminationCurriculumStage(_TerminationCurriculumStageOptional):
   step: int
 
 
+class _CommandCurriculumStageOptional(TypedDict, total=False):
+  difficulty: str
+  object_pose_range: dict[str, tuple[float, float]]
+  target_position_range: dict[str, tuple[float, float]]
+  resampling_time_range: tuple[float, float]
+
+
+class CommandCurriculumStage(_CommandCurriculumStageOptional):
+  step: int
+
+
 # Shared engine.  Stage dicts are passed directly from the public TypedDict
 # schemas.  Any key that isn't "step" or "params" is treated as a top-level
 # field on the target term config (e.g. "weight" on RewardTermCfg).
@@ -102,6 +113,13 @@ def _apply_stages(
     elif isinstance(v, torch.Tensor):
       result[key] = v
   return result
+
+
+def _set_nested_dataclass_fields(target: Any, values: dict[str, Any]) -> None:
+  for key, value in values.items():
+    if not hasattr(target, key):
+      raise AttributeError(f"Field '{key}' does not exist on {type(target).__name__}.")
+    setattr(target, key, value)
 
 
 # Public wrappers.
@@ -185,3 +203,58 @@ class termination_curriculum:
   ) -> dict[str, torch.Tensor]:
     del env_ids, termination_name, stages
     return _apply_stages(self._term_cfg, env.common_step_counter, self._stages)
+
+
+class command_curriculum:
+  """Update a command term's task difficulty based on training steps.
+
+  Stages may update top-level command fields such as ``difficulty`` or
+  ``resampling_time_range`` plus nested range dataclasses such as
+  ``object_pose_range`` and ``target_position_range``.
+  """
+
+  def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRlEnv):
+    command_name: str = cfg.params["command_name"]
+    stages: list[CommandCurriculumStage] = cfg.params["stages"]
+    self._command_name = command_name
+    command_cfgs = env.command_manager.cfg
+    if command_cfgs is None:
+      raise ValueError("command_curriculum requires an active CommandManager.")
+    self._term_cfg = command_cfgs[command_name]
+    self._stages = stages
+    for i in range(1, len(stages)):
+      if stages[i]["step"] < stages[i - 1]["step"]:
+        raise ValueError(
+          "Curriculum stages must be in nondecreasing step order, "
+          f"but stage {i} has step {stages[i]['step']} < "
+          f"{stages[i - 1]['step']}."
+        )
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    command_name: str,
+    stages: list[CommandCurriculumStage],
+  ) -> dict[str, torch.Tensor]:
+    del env_ids, command_name, stages
+    stage_index = 0
+    for i, stage in enumerate(self._stages):
+      if env.common_step_counter < stage["step"]:
+        continue
+      stage_index = i
+      if "difficulty" in stage:
+        self._term_cfg.difficulty = stage["difficulty"]  # type: ignore[attr-defined]
+      if "resampling_time_range" in stage:
+        self._term_cfg.resampling_time_range = stage["resampling_time_range"]
+      if "object_pose_range" in stage:
+        _set_nested_dataclass_fields(
+          self._term_cfg.object_pose_range,  # type: ignore[attr-defined]
+          stage["object_pose_range"],
+        )
+      if "target_position_range" in stage:
+        _set_nested_dataclass_fields(
+          self._term_cfg.target_position_range,  # type: ignore[attr-defined]
+          stage["target_position_range"],
+        )
+    return {"stage": torch.tensor(stage_index)}
