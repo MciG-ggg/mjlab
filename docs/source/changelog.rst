@@ -11,11 +11,14 @@ Added
 - Added a lightweight SO-101 pick-cube manipulation task,
   ``Mjlab-PickCube-SO101``, with a real-mesh SO-101 follower asset for
   tutorial teacher training.
-- Added an experimental ``train-sac`` entry point for lightweight Torch SAC
-  experiments on MJLab vector environments. This is a fork-local tutorial
-  runner; upstream MJLab's native training path remains rsl_rl on-policy/PPO.
+- Added an experimental ``train-sac`` entry point backed by
+  Stable-Baselines3 SAC for MJLab vector environments. This is fork-local
+  tutorial glue; upstream MJLab's native training path remains rsl_rl
+  on-policy/PPO.
 - Added SO-101 pick-cube curriculum shaping, gripper-cube contact rewards, and
   primitive jaw pads to stabilize early grasp exploration.
+- Added default deterministic SAC eval video capture for ``train-sac`` runs,
+  with W&B video logging when W&B is enabled.
 - Added ``BuiltinDcMotorActuator``, a native MuJoCo ``<dcmotor>`` wrapper.
   Supports voltage / position / velocity input modes with back-EMF,
   configurable motor constants, and optional integral, slew, inductance,
@@ -52,6 +55,9 @@ Fixed
 - Fixed SO-101 pick-cube training treating end-effector ground collisions as
   reward-neutral shortcuts by adding a terminal-contact penalty and clipping
   SO-101 policy actions before they reach the mesh-contact simulation.
+- Fixed SO-101 SAC lift shaping so push-down magnitude is penalized rather
+  than rewarded, and aligned the first-stage success metric with held
+  grasp-and-lift semantics.
 - Fixed domain randomization events that target different ``axes`` of the same
   model field (e.g. two ``dr.geom_size`` events scaling axis 0 and axis 1
   separately) silently clobbering each other. Each event now writes back only

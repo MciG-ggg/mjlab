@@ -1,26 +1,37 @@
-"""Experimental lightweight SAC trainer for MJLab vector environments.
+"""Train MJLab tasks with Stable-Baselines3 SAC.
 
-Upstream MJLab trains through the rsl_rl on-policy/PPO path. This script is a
-fork-local tutorial runner for SO-101 SAC experiments, not a general MJLab
-algorithm backend.
+MJLab's native training path remains rsl_rl on-policy/PPO. This command keeps a
+convenient ``train-sac`` entry point for tutorial experiments, but delegates the
+SAC algorithm itself to Stable-Baselines3 instead of maintaining a fork-local
+implementation.
 """
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
-import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import torch
 import tyro
-from torch import nn
-from torch.nn import functional as F
+import warp as wp
+from stable_baselines3 import SAC
+from stable_baselines3.common.callbacks import (
+  BaseCallback,
+  CallbackList,
+  CheckpointCallback,
+  EvalCallback,
+)
+from stable_baselines3.common.logger import HumanOutputFormat, KVWriter, Logger
+from stable_baselines3.common.vec_env import VecMonitor
 
 from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
+from mjlab.rl import Sb3MjlabVecEnvWrapper
 from mjlab.scripts._cli import maybe_print_top_level_help
 from mjlab.tasks.registry import list_tasks, load_env_cfg
 from mjlab.utils.gpu import select_gpus
@@ -39,11 +50,9 @@ class SacAgentCfg:
   gamma: float = 0.99
   tau: float = 0.005
   learning_rate: float = 3.0e-4
-  alpha_learning_rate: float = 3.0e-4
   initial_alpha: float = 0.2
   target_entropy: float | None = None
   hidden_dims: tuple[int, ...] = (512, 512, 256)
-  log_std_bounds: tuple[float, float] = (-5.0, 2.0)
   save_interval_timesteps: int = 500_000
   log_interval_steps: int = 50
   experiment_name: str = "so101_pick_cube_sac"
@@ -75,179 +84,6 @@ class TrainSacConfig:
     return TrainSacConfig(env=load_env_cfg(task_id))
 
 
-class ReplayBuffer:
-  def __init__(
-    self,
-    *,
-    capacity: int,
-    obs_dim: int,
-    action_dim: int,
-    device: torch.device,
-  ) -> None:
-    self.capacity = capacity
-    self.device = device
-    self.obs = torch.empty((capacity, obs_dim), device=device)
-    self.next_obs = torch.empty((capacity, obs_dim), device=device)
-    self.actions = torch.empty((capacity, action_dim), device=device)
-    self.rewards = torch.empty((capacity, 1), device=device)
-    self.dones = torch.empty((capacity, 1), device=device)
-    self.pos = 0
-    self.size = 0
-
-  def add_batch(
-    self,
-    obs: torch.Tensor,
-    actions: torch.Tensor,
-    rewards: torch.Tensor,
-    next_obs: torch.Tensor,
-    dones: torch.Tensor,
-  ) -> None:
-    batch_size = obs.shape[0]
-    if batch_size >= self.capacity:
-      obs = obs[-self.capacity :]
-      actions = actions[-self.capacity :]
-      rewards = rewards[-self.capacity :]
-      next_obs = next_obs[-self.capacity :]
-      dones = dones[-self.capacity :]
-      batch_size = self.capacity
-
-    end = self.pos + batch_size
-    if end <= self.capacity:
-      slc = slice(self.pos, end)
-      self.obs[slc] = obs
-      self.actions[slc] = actions
-      self.rewards[slc, 0] = rewards
-      self.next_obs[slc] = next_obs
-      self.dones[slc, 0] = dones
-    else:
-      first = self.capacity - self.pos
-      second = batch_size - first
-      self.add_batch(
-        obs[:first], actions[:first], rewards[:first], next_obs[:first], dones[:first]
-      )
-      self.add_batch(
-        obs[first : first + second],
-        actions[first : first + second],
-        rewards[first : first + second],
-        next_obs[first : first + second],
-        dones[first : first + second],
-      )
-      return
-
-    self.pos = end % self.capacity
-    self.size = min(self.capacity, self.size + batch_size)
-
-  def sample(self, batch_size: int) -> tuple[torch.Tensor, ...]:
-    indices = torch.randint(self.size, (batch_size,), device=self.device)
-    return (
-      self.obs[indices],
-      self.actions[indices],
-      self.rewards[indices],
-      self.next_obs[indices],
-      self.dones[indices],
-    )
-
-
-class Mlp(nn.Module):
-  def __init__(self, input_dim: int, output_dim: int, hidden_dims: tuple[int, ...]):
-    super().__init__()
-    layers: list[nn.Module] = []
-    last_dim = input_dim
-    for hidden_dim in hidden_dims:
-      layers.append(nn.Linear(last_dim, hidden_dim))
-      layers.append(nn.LayerNorm(hidden_dim))
-      layers.append(nn.SiLU())
-      last_dim = hidden_dim
-    layers.append(nn.Linear(last_dim, output_dim))
-    self.net = nn.Sequential(*layers)
-
-  def forward(self, x: torch.Tensor) -> torch.Tensor:
-    return self.net(x)
-
-
-class TanhGaussianActor(nn.Module):
-  def __init__(self, obs_dim: int, action_dim: int, cfg: SacAgentCfg) -> None:
-    super().__init__()
-    self.action_dim = action_dim
-    self.log_std_min, self.log_std_max = cfg.log_std_bounds
-    self.net = Mlp(obs_dim, action_dim * 2, cfg.hidden_dims)
-
-  def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    mean, log_std = self.net(obs).chunk(2, dim=-1)
-    log_std = log_std.clamp(self.log_std_min, self.log_std_max)
-    return mean, log_std
-
-  def sample(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    mean, log_std = self.forward(obs)
-    std = log_std.exp()
-    dist = torch.distributions.Normal(mean, std)
-    raw_action = dist.rsample()
-    action = torch.tanh(raw_action)
-    log_prob = dist.log_prob(raw_action)
-    correction = torch.log(1.0 - action.square() + 1.0e-6)
-    log_prob = (log_prob - correction).sum(dim=-1, keepdim=True)
-    return action, log_prob
-
-  def act(self, obs: torch.Tensor) -> torch.Tensor:
-    action, _ = self.sample(obs)
-    return action
-
-  def deterministic_act(self, obs: torch.Tensor) -> torch.Tensor:
-    mean, _log_std = self.forward(obs)
-    return torch.tanh(mean)
-
-
-class Critic(nn.Module):
-  def __init__(self, obs_dim: int, action_dim: int, cfg: SacAgentCfg) -> None:
-    super().__init__()
-    self.q = Mlp(obs_dim + action_dim, 1, cfg.hidden_dims)
-
-  def forward(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-    return self.q(torch.cat([obs, action], dim=-1))
-
-
-def _actor_obs(obs: dict[str, Any]) -> torch.Tensor:
-  actor_obs = obs["actor"]
-  if not isinstance(actor_obs, torch.Tensor):
-    raise TypeError("SAC trainer expects concatenated tensor actor observations.")
-  return actor_obs.float()
-
-
-def _soft_update(source: nn.Module, target: nn.Module, tau: float) -> None:
-  with torch.no_grad():
-    for source_param, target_param in zip(
-      source.parameters(), target.parameters(), strict=True
-    ):
-      target_param.mul_(1.0 - tau).add_(source_param, alpha=tau)
-
-
-def _save_checkpoint(
-  path: Path,
-  *,
-  global_step: int,
-  actor: TanhGaussianActor,
-  critic1: Critic,
-  critic2: Critic,
-  log_alpha: torch.Tensor,
-  task_id: str,
-  cfg: TrainSacConfig,
-) -> None:
-  path.parent.mkdir(parents=True, exist_ok=True)
-  torch.save(
-    {
-      "global_step": global_step,
-      "actor_state_dict": actor.state_dict(),
-      "critic1_state_dict": critic1.state_dict(),
-      "critic2_state_dict": critic2.state_dict(),
-      "log_alpha": log_alpha.detach().cpu(),
-      "task_id": task_id,
-      "agent_cfg": asdict(cfg.agent),
-      "num_envs": cfg.env.scene.num_envs,
-    },
-    path,
-  )
-
-
 def _init_wandb(
   *,
   task_id: str,
@@ -273,299 +109,310 @@ def _init_wandb(
   )
 
 
-def _prepare_sac_eval_env_cfg(env_cfg: ManagerBasedRlEnvCfg, cfg: SacAgentCfg) -> None:
-  env_cfg.scene.num_envs = cfg.eval_num_envs
-  env_cfg.seed = cfg.eval_seed
-  env_cfg.curriculum = {}
+class WandbOutputFormat(KVWriter):
+  """Stable-Baselines3 logger sink that writes scalar dumps directly to W&B."""
+
+  def write(
+    self,
+    key_values: Mapping[str, Any],
+    key_excluded: Mapping[str, tuple[str, ...]],
+    step: int = 0,
+  ) -> None:
+    import wandb
+
+    if wandb.run is None:
+      return
+
+    payload: dict[str, Any] = {}
+    for key, value in key_values.items():
+      if "wandb" in key_excluded.get(key, ()):
+        continue
+      normalized = self._normalize_value(value)
+      if normalized is not None:
+        payload[key] = normalized
+
+    if payload:
+      wandb.log(payload, step=step)
+
+  def close(self) -> None:
+    pass
+
+  @staticmethod
+  def _normalize_value(value: Any) -> Any | None:
+    if isinstance(value, (bool, int, float, str)):
+      return value
+    if hasattr(value, "detach"):
+      value = value.detach().cpu()
+    if hasattr(value, "numel") and value.numel() != 1:
+      return None
+    if hasattr(value, "item"):
+      item = value.item()
+      if isinstance(item, (bool, int, float, str)):
+        return item
+    return None
+
+
+def _set_sb3_wandb_logger(model: SAC, log_dir: Path) -> None:
+  model.set_logger(
+    Logger(
+      folder=str(log_dir),
+      output_formats=[HumanOutputFormat(sys.stdout), WandbOutputFormat()],
+    )
+  )
+
+
+class EvalVideoCallback(BaseCallback):
+  """Record one deterministic eval episode and optionally upload it to W&B."""
+
+  def __init__(
+    self,
+    video_env: VecMonitor,
+    *,
+    video_dir: Path,
+    eval_freq: int,
+    max_frames: int,
+    max_steps: int,
+    wandb_enable: bool,
+    fps: int = 30,
+  ) -> None:
+    super().__init__()
+    if max_frames <= 0:
+      raise ValueError("eval_video_length must be positive when eval_video=True.")
+    if max_steps <= 0:
+      raise ValueError("eval_max_steps must be positive when set.")
+    self.video_env = video_env
+    self.video_dir = video_dir
+    self.eval_freq = eval_freq
+    self.max_frames = max_frames
+    self.max_steps = max_steps
+    self.wandb_enable = wandb_enable
+    self.fps = fps
+
+  def _on_step(self) -> bool:
+    if self.eval_freq <= 0 or self.n_calls % self.eval_freq != 0:
+      return True
+    video_path = self.video_dir / f"eval_step_{self.num_timesteps}.mp4"
+    if not self._record_video(video_path):
+      return True
+
+    self.logger.record("eval/video_path", str(video_path))
+    print(f"[INFO] Saved deterministic eval video: {video_path}", flush=True)
+    if self.wandb_enable:
+      self._log_wandb_video(video_path)
+    return True
+
+  def _record_video(self, video_path: Path) -> bool:
+    import mediapy as media
+
+    self.video_dir.mkdir(parents=True, exist_ok=True)
+    obs = self.video_env.reset()
+    frames: list[Any] = []
+    for _step in range(self.max_steps):
+      frame = self.video_env.render(mode="rgb_array")
+      if frame is not None and len(frames) < self.max_frames:
+        frames.append(frame)
+      action, _state = self.model.predict(cast(Any, obs), deterministic=True)
+      obs, _reward, dones, _infos = self.video_env.step(action)
+      if bool(dones[0]):
+        break
+      if len(frames) >= self.max_frames:
+        break
+
+    if not frames:
+      print("[WARN] Eval video requested but render() produced no frames.", flush=True)
+      return False
+    media.write_video(str(video_path), frames, fps=self.fps)
+    return True
+
+  def _log_wandb_video(self, video_path: Path) -> None:
+    import wandb
+
+    if wandb.run is None:
+      return
+    key = f"eval/video_step_{self.num_timesteps}"
+    wandb.log(
+      {
+        key: wandb.Video(str(video_path), fps=self.fps, format="mp4"),
+        "eval/video_path": str(video_path),
+      },
+      step=self.num_timesteps,
+    )
+    print(f"[INFO] Logged eval video to W&B key: {key}", flush=True)
+
+
+def _prepare_sac_env_cfg(env_cfg: ManagerBasedRlEnvCfg, cfg: SacAgentCfg) -> None:
+  env_cfg.seed = cfg.seed
+  env_cfg.auto_reset = False
   env_cfg.scale_rewards_by_dt = not cfg.disable_dt_reward_scaling
+
+
+def _prepare_sac_eval_env_cfg(
+  env_cfg: ManagerBasedRlEnvCfg,
+  cfg: SacAgentCfg,
+  *,
+  num_envs: int | None = None,
+) -> None:
+  _prepare_sac_env_cfg(env_cfg, cfg)
+  env_cfg.scene.num_envs = cfg.eval_num_envs if num_envs is None else num_envs
+  env_cfg.seed = cfg.eval_seed
+  if cfg.eval_max_steps is not None:
+    if cfg.eval_max_steps <= 0:
+      raise ValueError("eval_max_steps must be positive when set.")
+    env_cfg.episode_length_s = (
+      cfg.eval_max_steps * env_cfg.sim.mujoco.timestep * env_cfg.decimation
+    )
+  env_cfg.curriculum = {}
   for group_cfg in env_cfg.observations.values():
     group_cfg.enable_corruption = False
 
 
-def _write_eval_json(path: Path, result: dict[str, Any]) -> None:
-  import json
+def _copy_eval_curriculum_stage_selection(
+  eval_env_cfg: ManagerBasedRlEnvCfg,
+  train_env_cfg: ManagerBasedRlEnvCfg,
+) -> None:
+  """Mirror command-stage CLI overrides into freshly loaded eval configs."""
+  for command_name, train_command_cfg in train_env_cfg.commands.items():
+    eval_command_cfg = eval_env_cfg.commands.get(command_name)
+    if eval_command_cfg is None:
+      continue
+    stage_name = getattr(train_command_cfg, "curriculum_stage_name", None)
+    if stage_name is not None and hasattr(eval_command_cfg, "curriculum_stage_name"):
+      setattr(eval_command_cfg, "curriculum_stage_name", stage_name)
 
-  path.parent.mkdir(parents=True, exist_ok=True)
-  path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+def _make_sb3_env(
+  env_cfg: ManagerBasedRlEnvCfg,
+  *,
+  device: torch.device,
+  render_mode: str | None = None,
+) -> VecMonitor:
+  env = ManagerBasedRlEnv(cfg=env_cfg, device=str(device), render_mode=render_mode)
+  return VecMonitor(Sb3MjlabVecEnvWrapper(env))
 
 
-def _evaluate_sac_checkpoint(
+def _callback_frequency(save_interval_timesteps: int, num_envs: int) -> int:
+  return max(save_interval_timesteps // max(num_envs, 1), 1)
+
+
+def _build_callbacks(
   *,
   task_id: str,
-  actor: TanhGaussianActor,
   cfg: TrainSacConfig,
-  global_step: int,
   device: torch.device,
   log_dir: Path,
-) -> dict[str, Any]:
-  import mediapy as media
-
-  eval_env_cfg = load_env_cfg(task_id, play=False)
-  _prepare_sac_eval_env_cfg(eval_env_cfg, cfg.agent)
-  render_mode = "rgb_array" if cfg.agent.eval_video else None
-  eval_env = ManagerBasedRlEnv(
-    cfg=eval_env_cfg,
-    device=str(device),
-    render_mode=render_mode,
+) -> tuple[BaseCallback | None, tuple[VecMonitor, ...]]:
+  callbacks: list[BaseCallback] = []
+  callback_envs: list[VecMonitor] = []
+  save_freq = _callback_frequency(
+    cfg.agent.save_interval_timesteps,
+    cfg.env.scene.num_envs,
   )
-  eval_env.seed(cfg.agent.eval_seed)
 
-  obs_dict, _extras = eval_env.reset()
-  obs = _actor_obs(obs_dict)
-  returns = torch.zeros(eval_env.num_envs, device=device)
-  lengths = torch.zeros(eval_env.num_envs, device=device)
-  frames = []
-  completed = 0
-  return_sum = 0.0
-  length_sum = 0.0
-  success_sum = 0.0
-  success_samples = 0
-  terminated_sum = 0
-  timeout_sum = 0
-  step_limit = cfg.agent.eval_max_steps or eval_env.max_episode_length
-
-  actor_was_training = actor.training
-  actor.eval()
-  with torch.no_grad():
-    for step in range(step_limit):
-      if cfg.agent.eval_video and step < cfg.agent.eval_video_length:
-        frame = eval_env.render()
-        if frame is not None:
-          frames.append(frame)
-
-      actions = actor.deterministic_act(obs)
-      next_obs_dict, rewards, terminated, time_outs, extras = eval_env.step(actions)
-      obs = _actor_obs(next_obs_dict)
-      returns += rewards
-      lengths += 1
-
-      done = torch.logical_or(terminated, time_outs)
-      done_ids = done.nonzero(as_tuple=False).flatten()
-      if len(done_ids) == 0:
-        continue
-
-      take = min(int(done_ids.numel()), cfg.agent.eval_episodes - completed)
-      selected = done_ids[:take]
-      return_sum += float(returns[selected].sum().detach().cpu().item())
-      length_sum += float(lengths[selected].sum().detach().cpu().item())
-      terminated_sum += int(terminated[selected].sum().detach().cpu().item())
-      timeout_sum += int(time_outs[selected].sum().detach().cpu().item())
-
-      log = extras.get("log", {})
-      for key, value in log.items():
-        if key.endswith("/episode_success"):
-          success_sum += float(value) * take
-          success_samples += take
-          break
-
-      returns[done_ids] = 0.0
-      lengths[done_ids] = 0.0
-      completed += take
-      if completed >= cfg.agent.eval_episodes:
-        break
-
-  if actor_was_training:
-    actor.train()
-
-  video_path: Path | None = None
-  if frames:
-    video_path = log_dir / "eval_videos" / f"sac_model_{global_step}.mp4"
-    video_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_fps = eval_env.metadata.get("render_fps", 30)
-    fps = float(raw_fps) if isinstance(raw_fps, int | float | str) else 30.0
-    media.write_video(
-      str(video_path),
-      frames,
-      fps=fps,
+  callbacks.append(
+    CheckpointCallback(
+      save_freq=save_freq,
+      save_path=str(log_dir),
+      name_prefix="sac_model",
+      save_replay_buffer=False,
+      save_vecnormalize=True,
     )
-
-  eval_env.close()
-  result: dict[str, Any] = {
-    "task_id": task_id,
-    "global_step": global_step,
-    "completed_episodes": completed,
-    "requested_episodes": cfg.agent.eval_episodes,
-    "eval_num_envs": cfg.agent.eval_num_envs,
-    "eval_seed": cfg.agent.eval_seed,
-    "eval_max_steps": step_limit,
-    "mean_return": return_sum / completed if completed else None,
-    "mean_episode_length": length_sum / completed if completed else None,
-    "success_rate": success_sum / success_samples if success_samples else None,
-    "terminated_rate": terminated_sum / completed if completed else None,
-    "timeout_rate": timeout_sum / completed if completed else None,
-    "video_file": str(video_path) if video_path is not None else None,
-  }
-  return result
-
-
-def _log_save_artifacts(
-  *,
-  wandb_run: Any | None,
-  ckpt: Path,
-  eval_json: Path | None,
-  video_path: Path | None,
-  result: dict[str, Any] | None,
-  global_step: int,
-  cfg: SacAgentCfg,
-) -> None:
-  if wandb_run is None:
-    return
-  import wandb
-
-  payload: dict[str, Any] = {}
-  if result is not None:
-    for key in (
-      "mean_return",
-      "mean_episode_length",
-      "success_rate",
-      "terminated_rate",
-      "timeout_rate",
-    ):
-      if result.get(key) is not None:
-        payload[f"eval/{key}"] = result[key]
-  if video_path is not None:
-    payload["eval/video"] = wandb.Video(str(video_path), format="mp4")
-  if payload:
-    wandb_run.log(payload, step=global_step)
-
-  if cfg.upload_model:
-    artifact = wandb.Artifact(f"sac-checkpoint-{global_step}", type="model")
-    artifact.add_file(str(ckpt))
-    if eval_json is not None:
-      artifact.add_file(str(eval_json))
-    if video_path is not None:
-      artifact.add_file(str(video_path))
-    wandb_run.log_artifact(artifact)
-
-
-def _save_eval_and_log(
-  *,
-  task_id: str,
-  global_step: int,
-  ckpt: Path,
-  actor: TanhGaussianActor,
-  critic1: Critic,
-  critic2: Critic,
-  log_alpha: torch.Tensor,
-  cfg: TrainSacConfig,
-  device: torch.device,
-  log_dir: Path,
-  wandb_run: Any | None,
-) -> None:
-  _save_checkpoint(
-    ckpt,
-    global_step=global_step,
-    actor=actor,
-    critic1=critic1,
-    critic2=critic2,
-    log_alpha=log_alpha,
-    task_id=task_id,
-    cfg=cfg,
   )
-  print(f"[INFO] Saved checkpoint: {ckpt}", flush=True)
 
-  result: dict[str, Any] | None = None
-  eval_json: Path | None = None
-  video_path: Path | None = None
   if cfg.agent.eval_on_save:
-    print(f"[INFO] Evaluating checkpoint at SAC step {global_step}", flush=True)
-    result = _evaluate_sac_checkpoint(
-      task_id=task_id,
-      actor=actor,
-      cfg=cfg,
-      global_step=global_step,
-      device=device,
-      log_dir=log_dir,
+    eval_env_cfg = load_env_cfg(task_id, play=False)
+    _copy_eval_curriculum_stage_selection(eval_env_cfg, cfg.env)
+    _prepare_sac_eval_env_cfg(eval_env_cfg, cfg.agent)
+    eval_env = _make_sb3_env(eval_env_cfg, device=device, render_mode=None)
+    callback_envs.append(eval_env)
+    callbacks.append(
+      EvalCallback(
+        eval_env,
+        best_model_save_path=str(log_dir / "best_model"),
+        log_path=str(log_dir / "eval"),
+        eval_freq=save_freq,
+        n_eval_episodes=cfg.agent.eval_episodes,
+        deterministic=True,
+        render=False,
+      )
     )
-    eval_json = log_dir / "eval" / f"{ckpt.stem}.json"
-    _write_eval_json(eval_json, result)
-    if result.get("video_file") is not None:
-      video_path = Path(str(result["video_file"]))
-    print(
-      "[INFO] Eval result: "
-      f"success={result.get('success_rate')} "
-      f"return={result.get('mean_return')} "
-      f"video={result.get('video_file')}",
-      flush=True,
+    if cfg.agent.eval_video:
+      video_env_cfg = load_env_cfg(task_id, play=False)
+      _copy_eval_curriculum_stage_selection(video_env_cfg, cfg.env)
+      _prepare_sac_eval_env_cfg(video_env_cfg, cfg.agent, num_envs=1)
+      video_env = _make_sb3_env(video_env_cfg, device=device, render_mode="rgb_array")
+      callback_envs.append(video_env)
+      callbacks.append(
+        EvalVideoCallback(
+          video_env,
+          video_dir=log_dir / "videos" / "eval",
+          eval_freq=save_freq,
+          max_frames=cfg.agent.eval_video_length,
+          max_steps=cfg.agent.eval_max_steps or cfg.agent.eval_video_length,
+          wandb_enable=cfg.agent.wandb_enable,
+        )
+      )
+
+  if cfg.agent.wandb_enable:
+    from wandb.integration.sb3 import WandbCallback
+
+    callbacks.append(
+      WandbCallback(
+        model_save_path=str(log_dir / "wandb_models")
+        if cfg.agent.upload_model
+        else None,
+        model_save_freq=save_freq if cfg.agent.upload_model else 0,
+        gradient_save_freq=0,
+      )
     )
 
-  _log_save_artifacts(
-    wandb_run=wandb_run,
-    ckpt=ckpt,
-    eval_json=eval_json,
-    video_path=video_path,
-    result=result,
-    global_step=global_step,
-    cfg=cfg.agent,
-  )
+  if len(callbacks) == 1:
+    return callbacks[0], tuple(callback_envs)
+  return CallbackList(callbacks), tuple(callback_envs)
 
 
-def _train_step(
-  *,
-  replay: ReplayBuffer,
-  actor: TanhGaussianActor,
-  critic1: Critic,
-  critic2: Critic,
-  target_critic1: Critic,
-  target_critic2: Critic,
-  actor_optim: torch.optim.Optimizer,
-  critic_optim: torch.optim.Optimizer,
-  alpha_optim: torch.optim.Optimizer,
-  log_alpha: torch.Tensor,
-  cfg: SacAgentCfg,
-  target_entropy: float,
-) -> dict[str, float]:
-  obs, actions, rewards, next_obs, dones = replay.sample(cfg.batch_size)
-  alpha = log_alpha.exp()
-
-  with torch.no_grad():
-    next_actions, next_log_prob = actor.sample(next_obs)
-    target_q = torch.minimum(
-      target_critic1(next_obs, next_actions),
-      target_critic2(next_obs, next_actions),
-    )
-    target = rewards + (1.0 - dones) * cfg.gamma * (target_q - alpha * next_log_prob)
-
-  current_q1 = critic1(obs, actions)
-  current_q2 = critic2(obs, actions)
-  critic_loss = F.mse_loss(current_q1, target) + F.mse_loss(current_q2, target)
-  critic_optim.zero_grad(set_to_none=True)
-  critic_loss.backward()
-  critic_optim.step()
-
-  sampled_actions, log_prob = actor.sample(obs)
-  actor_q = torch.minimum(critic1(obs, sampled_actions), critic2(obs, sampled_actions))
-  actor_loss = (alpha.detach() * log_prob - actor_q).mean()
-  actor_optim.zero_grad(set_to_none=True)
-  actor_loss.backward()
-  actor_optim.step()
-
-  alpha_loss = -(log_alpha * (log_prob.detach() + target_entropy)).mean()
-  alpha_optim.zero_grad(set_to_none=True)
-  alpha_loss.backward()
-  alpha_optim.step()
-
-  _soft_update(critic1, target_critic1, cfg.tau)
-  _soft_update(critic2, target_critic2, cfg.tau)
-
+def _policy_kwargs(cfg: SacAgentCfg) -> dict[str, Any]:
   return {
-    "critic_loss": float(critic_loss.detach().cpu()),
-    "actor_loss": float(actor_loss.detach().cpu()),
-    "alpha_loss": float(alpha_loss.detach().cpu()),
-    "alpha": float(log_alpha.exp().detach().cpu()),
+    "activation_fn": torch.nn.SiLU,
+    "net_arch": list(cfg.hidden_dims),
   }
+
+
+def _target_entropy(cfg: SacAgentCfg) -> str | float:
+  return "auto" if cfg.target_entropy is None else cfg.target_entropy
+
+
+def _ent_coef(cfg: SacAgentCfg) -> str:
+  return f"auto_{cfg.initial_alpha}"
+
+
+def _set_warp_mempool_enabled(device: torch.device, enable: bool) -> None:
+  """Enable Warp's mempool across old and new Warp API signatures."""
+  set_enabled = cast(Any, wp.set_mempool_enabled)
+  try:
+    num_parameters = len(inspect.signature(set_enabled).parameters)
+  except (TypeError, ValueError):
+    num_parameters = 2
+
+  if num_parameters == 1:
+    set_enabled(enable)
+  else:
+    set_enabled(str(device), enable)
 
 
 def run_train_sac(task_id: str, cfg: TrainSacConfig, log_dir: Path) -> None:
   cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
   device = torch.device("cpu" if cuda_visible == "" else "cuda:0")
   configure_torch_backends()
+  # Enable Warp's CUDA memory pool so the simulation can capture and replay
+  # CUDA graphs. Without this, Simulation._should_use_cuda_graph() falls back
+  # to direct kernel launches and the GPU stays underutilized because
+  # every step incurs full host-side dispatch overhead.
+  if device.type == "cuda":
+    _set_warp_mempool_enabled(device, True)
   torch.manual_seed(cfg.agent.seed)
-  cfg.env.seed = cfg.agent.seed
-  if cfg.agent.disable_dt_reward_scaling:
-    cfg.env.scale_rewards_by_dt = False
+  _prepare_sac_env_cfg(cfg.env, cfg.agent)
 
-  print(f"[INFO] SAC training with: device={device}, seed={cfg.agent.seed}")
+  print(f"[INFO] SB3 SAC training with: device={device}, seed={cfg.agent.seed}")
   print(f"[INFO] Logging experiment in directory: {log_dir}")
   wandb_run = _init_wandb(
     task_id=task_id,
@@ -574,156 +421,51 @@ def run_train_sac(task_id: str, cfg: TrainSacConfig, log_dir: Path) -> None:
     run_name=log_dir.name,
   )
 
-  env = ManagerBasedRlEnv(cfg=cfg.env, device=str(device), render_mode=None)
-  obs_dict, _extras = env.reset()
-  obs = _actor_obs(obs_dict)
-  obs_dim = obs.shape[-1]
-  action_dim = env.action_manager.total_action_dim
-
-  actor = TanhGaussianActor(obs_dim, action_dim, cfg.agent).to(device)
-  critic1 = Critic(obs_dim, action_dim, cfg.agent).to(device)
-  critic2 = Critic(obs_dim, action_dim, cfg.agent).to(device)
-  target_critic1 = Critic(obs_dim, action_dim, cfg.agent).to(device)
-  target_critic2 = Critic(obs_dim, action_dim, cfg.agent).to(device)
-  target_critic1.load_state_dict(critic1.state_dict())
-  target_critic2.load_state_dict(critic2.state_dict())
-
-  actor_optim = torch.optim.Adam(actor.parameters(), lr=cfg.agent.learning_rate)
-  critic_optim = torch.optim.Adam(
-    list(critic1.parameters()) + list(critic2.parameters()),
-    lr=cfg.agent.learning_rate,
-  )
-  log_alpha = (
-    torch.tensor(
-      float(cfg.agent.initial_alpha),
-      device=device,
-    )
-    .log()
-    .requires_grad_()
-  )
-  alpha_optim = torch.optim.Adam([log_alpha], lr=cfg.agent.alpha_learning_rate)
-  target_entropy = cfg.agent.target_entropy
-  if target_entropy is None:
-    target_entropy = -float(action_dim)
-
-  replay = ReplayBuffer(
-    capacity=cfg.agent.buffer_size,
-    obs_dim=obs_dim,
-    action_dim=action_dim,
-    device=device,
-  )
-
+  log_dir.mkdir(parents=True, exist_ok=True)
   dump_yaml(log_dir / "params" / "env.yaml", asdict(cfg.env))
   dump_yaml(log_dir / "params" / "agent.yaml", asdict(cfg.agent))
 
-  last_save_step = 0
-  global_step = 0
-  env_step = 0
-  last_metrics: dict[str, float] = {}
-  start_time = time.time()
-
-  while global_step < cfg.agent.total_timesteps:
-    if global_step < cfg.agent.learning_starts:
-      actions = torch.empty(env.num_envs, action_dim, device=device).uniform_(-1.0, 1.0)
-    else:
-      with torch.no_grad():
-        actions = actor.act(obs)
-
-    next_obs_dict, rewards, terminated, time_outs, extras = env.step(actions)
-    next_obs = _actor_obs(next_obs_dict)
-    dones = torch.logical_or(terminated, time_outs).float()
-    replay.add_batch(obs, actions, rewards.float(), next_obs, dones)
-
-    obs = next_obs
-    env_step += 1
-    global_step += env.num_envs
-
-    train_metrics: dict[str, float] = {}
-    if replay.size >= cfg.agent.learning_starts:
-      for _ in range(cfg.agent.gradient_steps):
-        train_metrics = _train_step(
-          replay=replay,
-          actor=actor,
-          critic1=critic1,
-          critic2=critic2,
-          target_critic1=target_critic1,
-          target_critic2=target_critic2,
-          actor_optim=actor_optim,
-          critic_optim=critic_optim,
-          alpha_optim=alpha_optim,
-          log_alpha=log_alpha,
-          cfg=cfg.agent,
-          target_entropy=target_entropy,
-        )
-
-    log_info = extras.get("log", {})
-    if log_info:
-      last_metrics = {
-        key: float(value)
-        for key, value in log_info.items()
-        if isinstance(value, (int, float))
-      }
-
-    if env_step % cfg.agent.log_interval_steps == 0:
-      elapsed = max(time.time() - start_time, 1.0e-6)
-      sps = int(global_step / elapsed)
-      reward_mean = float(rewards.mean().detach().cpu())
-      success = last_metrics.get("Metrics/lift_height/episode_success", 0.0)
-      collision = last_metrics.get("Episode_Termination/ee_ground_collision", 0.0)
-      print(
-        f"[SAC] step={global_step} env_step={env_step} sps={sps} "
-        f"reward={reward_mean:.4f} success={success:.3f} "
-        f"ee_ground_collision={collision:.3f} "
-        f"actor_loss={train_metrics.get('actor_loss', 0.0):.4f} "
-        f"critic_loss={train_metrics.get('critic_loss', 0.0):.4f} "
-        f"alpha={train_metrics.get('alpha', cfg.agent.initial_alpha):.4f}",
-        flush=True,
-      )
-      if wandb_run is not None:
-        wandb_run.log(
-          {
-            "train/reward": reward_mean,
-            "train/sps": sps,
-            "train/success": success,
-            "train/ee_ground_collision": collision,
-            "train/actor_loss": train_metrics.get("actor_loss", 0.0),
-            "train/critic_loss": train_metrics.get("critic_loss", 0.0),
-            "train/alpha": train_metrics.get("alpha", cfg.agent.initial_alpha),
-          },
-          step=global_step,
-        )
-
-    if global_step - last_save_step >= cfg.agent.save_interval_timesteps:
-      ckpt = log_dir / f"sac_model_{global_step}.pt"
-      _save_eval_and_log(
-        task_id=task_id,
-        global_step=global_step,
-        ckpt=ckpt,
-        actor=actor,
-        critic1=critic1,
-        critic2=critic2,
-        log_alpha=log_alpha,
-        cfg=cfg,
-        device=device,
-        log_dir=log_dir,
-        wandb_run=wandb_run,
-      )
-      last_save_step = global_step
-
-  _save_eval_and_log(
+  env = _make_sb3_env(cfg.env, device=device)
+  callback, callback_envs = _build_callbacks(
     task_id=task_id,
-    global_step=global_step,
-    ckpt=log_dir / "sac_model_final.pt",
-    actor=actor,
-    critic1=critic1,
-    critic2=critic2,
-    log_alpha=log_alpha,
     cfg=cfg,
     device=device,
     log_dir=log_dir,
-    wandb_run=wandb_run,
   )
+
+  model = SAC(
+    "MlpPolicy",
+    env,
+    buffer_size=cfg.agent.buffer_size,
+    learning_starts=cfg.agent.learning_starts,
+    batch_size=cfg.agent.batch_size,
+    tau=cfg.agent.tau,
+    gamma=cfg.agent.gamma,
+    train_freq=(1, "step"),
+    gradient_steps=cfg.agent.gradient_steps,
+    learning_rate=cfg.agent.learning_rate,
+    ent_coef=_ent_coef(cfg.agent),
+    target_entropy=_target_entropy(cfg.agent),
+    policy_kwargs=_policy_kwargs(cfg.agent),
+    seed=cfg.agent.seed,
+    device=str(device),
+    verbose=1,
+  )
+  if wandb_run is not None:
+    _set_sb3_wandb_logger(model, log_dir)
+  model.learn(
+    total_timesteps=cfg.agent.total_timesteps,
+    callback=callback,
+    log_interval=cfg.agent.log_interval_steps,
+  )
+
+  final_model_path = log_dir / "sac_model_final"
+  model.save(str(final_model_path))
+  print(f"[INFO] Saved final SB3 SAC model: {final_model_path}.zip", flush=True)
+
   env.close()
+  for callback_env in callback_envs:
+    callback_env.close()
   if wandb_run is not None:
     wandb_run.finish()
 
@@ -738,7 +480,7 @@ def launch_training(task_id: str, args: TrainSacConfig | None = None) -> None:
 
   selected_gpus, num_gpus = select_gpus(args.gpu_ids)
   if num_gpus > 1:
-    raise ValueError("SAC trainer currently supports one GPU; pass a single --gpu-ids.")
+    raise ValueError("SB3 SAC trainer currently supports one GPU; pass one --gpu-ids.")
   if selected_gpus is None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
   else:

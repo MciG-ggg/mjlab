@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import torch
 
@@ -32,8 +32,17 @@ class TerminationCurriculumStage(_TerminationCurriculumStageOptional):
 
 
 class _CommandCurriculumStageOptional(TypedDict, total=False):
+  curriculum_stage_name: str
   difficulty: str
   object_pose_range: dict[str, tuple[float, float]]
+  reset_anchor_joint_pos: dict[str, float]
+  reset_anchor_entity_name: str | None
+  reset_object_geom_names: tuple[str, ...]
+  reset_object_offset: tuple[float, float, float]
+  reset_object_position_noise: tuple[float, float, float]
+  reset_object_site_name: str | None
+  reset_object_source: str
+  reset_object_yaw_range: tuple[float, float]
   target_position_range: dict[str, tuple[float, float]]
   resampling_time_range: tuple[float, float]
 
@@ -229,6 +238,13 @@ class command_curriculum:
           f"but stage {i} has step {stages[i]['step']} < "
           f"{stages[i - 1]['step']}."
         )
+    for stage in stages:
+      for key in stage:
+        if key not in _RESERVED_KEYS and not hasattr(self._term_cfg, key):
+          raise AttributeError(
+            f"Field '{key}' does not exist on the resolved command config "
+            f"for '{command_name}'."
+          )
 
   def __call__(
     self,
@@ -243,18 +259,19 @@ class command_curriculum:
       if env.common_step_counter < stage["step"]:
         continue
       stage_index = i
-      if "difficulty" in stage:
-        self._term_cfg.difficulty = stage["difficulty"]  # type: ignore[attr-defined]
-      if "resampling_time_range" in stage:
-        self._term_cfg.resampling_time_range = stage["resampling_time_range"]
-      if "object_pose_range" in stage:
-        _set_nested_dataclass_fields(
-          self._term_cfg.object_pose_range,  # type: ignore[attr-defined]
-          stage["object_pose_range"],
-        )
-      if "target_position_range" in stage:
-        _set_nested_dataclass_fields(
-          self._term_cfg.target_position_range,  # type: ignore[attr-defined]
-          stage["target_position_range"],
-        )
+      for key, value in stage.items():
+        if key in _RESERVED_KEYS:
+          continue
+        if key == "object_pose_range":
+          _set_nested_dataclass_fields(
+            self._term_cfg.object_pose_range,  # type: ignore[attr-defined]
+            cast(dict[str, Any], value),
+          )
+        elif key == "target_position_range":
+          _set_nested_dataclass_fields(
+            self._term_cfg.target_position_range,  # type: ignore[attr-defined]
+            cast(dict[str, Any], value),
+          )
+        else:
+          setattr(self._term_cfg, key, value)
     return {"stage": torch.tensor(stage_index)}
