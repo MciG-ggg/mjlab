@@ -131,6 +131,32 @@ def _set_nested_dataclass_fields(target: Any, values: dict[str, Any]) -> None:
     setattr(target, key, value)
 
 
+def _num_envs(env: ManagerBasedRlEnv) -> int:
+  num_envs = getattr(env, "num_envs", None)
+  if num_envs is not None:
+    return int(num_envs)
+  scene = getattr(env, "scene", None)
+  if scene is not None and getattr(scene, "num_envs", None) is not None:
+    return int(scene.num_envs)
+  cfg = getattr(env, "cfg", None)
+  scene_cfg = getattr(cfg, "scene", None)
+  if scene_cfg is not None and getattr(scene_cfg, "num_envs", None) is not None:
+    return int(scene_cfg.num_envs)
+  return 1
+
+
+def _curriculum_step_counter(env: ManagerBasedRlEnv, step_unit: str) -> int:
+  step_counter = int(env.common_step_counter)
+  if step_unit in {"env_steps", "vector_steps"}:
+    return step_counter
+  if step_unit in {"aggregate_env_steps", "sample_steps"}:
+    return step_counter * _num_envs(env)
+  raise ValueError(
+    "Unsupported curriculum step_unit "
+    f"{step_unit!r}; expected 'env_steps' or 'aggregate_env_steps'."
+  )
+
+
 # Public wrappers.
 
 
@@ -219,13 +245,19 @@ class command_curriculum:
 
   Stages may update top-level command fields such as ``difficulty`` or
   ``resampling_time_range`` plus nested range dataclasses such as
-  ``object_pose_range`` and ``target_position_range``.
+  ``object_pose_range`` and ``target_position_range``. Command configs may set
+  ``pin_curriculum_stage=True`` to make an explicit CLI/YAML stage selection
+  diagnosable without the progressive curriculum advancing it later. Set
+  ``step_unit="aggregate_env_steps"`` when stage thresholds should match RL
+  sample counts from a vectorized learner rather than full vector-environment
+  step calls.
   """
 
   def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRlEnv):
     command_name: str = cfg.params["command_name"]
     stages: list[CommandCurriculumStage] = cfg.params["stages"]
     self._command_name = command_name
+    self._step_unit: str = cfg.params.get("step_unit", "env_steps")
     command_cfgs = env.command_manager.cfg
     if command_cfgs is None:
       raise ValueError("command_curriculum requires an active CommandManager.")
@@ -252,11 +284,16 @@ class command_curriculum:
     env_ids: torch.Tensor,
     command_name: str,
     stages: list[CommandCurriculumStage],
+    step_unit: str = "env_steps",
   ) -> dict[str, torch.Tensor]:
-    del env_ids, command_name, stages
+    del env_ids, command_name, stages, step_unit
+    if getattr(self._term_cfg, "pin_curriculum_stage", False):
+      return {"pinned": torch.tensor(True)}
+
+    step_counter = _curriculum_step_counter(env, self._step_unit)
     stage_index = 0
     for i, stage in enumerate(self._stages):
-      if env.common_step_counter < stage["step"]:
+      if step_counter < stage["step"]:
         continue
       stage_index = i
       for key, value in stage.items():
@@ -274,4 +311,4 @@ class command_curriculum:
           )
         else:
           setattr(self._term_cfg, key, value)
-    return {"stage": torch.tensor(stage_index)}
+    return {"stage": torch.tensor(stage_index), "step": torch.tensor(step_counter)}

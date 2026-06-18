@@ -212,6 +212,37 @@ def test_reset_clears_buffers(device):
   assert not torch.all(action.raw_action[[1, 3]] == 0.0)
 
 
+def test_integrated_relative_target_persists_across_zero_actions(device):
+  entity, sim = _make_entity(device)
+  env = _make_env(entity, sim, device)
+  cfg = DifferentialIKActionCfg(
+    entity_name="robot",
+    actuator_names=("joint.*",),
+    frame_name="ee",
+    frame_type="body",
+    orientation_weight=0.0,
+    use_relative_mode=True,
+    integrate_relative_targets=True,
+    delta_pos_scale=0.02,
+  )
+  action: DifferentialIKAction = cfg.build(env)
+
+  initial_pos, _ = action._get_frame_pose()
+  action.process_actions(torch.tensor([[1.0, 0.0, 0.0]] * NUM_ENVS, device=device))
+  expected_target = initial_pos.clone()
+  expected_target[:, 0] += 0.02
+  assert torch.allclose(action.desired_position, expected_target)
+
+  # Move the physical frame. With pick-101-style integrated targets, a zero
+  # action keeps the previously commanded Cartesian target instead of following
+  # the drifted frame pose.
+  q = torch.tensor([[0.1, 0.0, 0.0]] * NUM_ENVS, device=device)
+  entity.write_joint_position_to_sim(q, joint_ids=action._joint_ids)
+  sim.forward()
+  action.process_actions(torch.zeros(NUM_ENVS, 3, device=device))
+  assert torch.allclose(action.desired_position, expected_target)
+
+
 def test_joint_limits_respected(device):
   """IK with joint_limit_weight keeps joints within bounds."""
   entity, sim = _make_entity(device, xml=TIGHT_ARM_XML)

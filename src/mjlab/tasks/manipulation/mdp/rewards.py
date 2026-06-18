@@ -85,6 +85,21 @@ def staged_position_reward(
   return reaching * (1.0 + bringing)
 
 
+def pick101_reach_reward(
+  env: ManagerBasedRlEnv,
+  object_name: str,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  scale: float = 10.0,
+) -> torch.Tensor:
+  """ggand0/pick-101 v11 reach reward: ``1 - tanh(scale * ||ee-cube||)``."""
+  robot: Entity = env.scene[asset_cfg.name]
+  obj: Entity = env.scene[object_name]
+  ee_pos_w = robot.data.site_pos_w[:, asset_cfg.site_ids].squeeze(1)
+  obj_pos_w = obj.data.root_link_pos_w
+  distance = torch.norm(ee_pos_w - obj_pos_w, dim=-1)
+  return 1.0 - torch.tanh(scale * distance)
+
+
 def bring_object_reward(
   env: ManagerBasedRlEnv,
   command_name: str,
@@ -151,6 +166,17 @@ def object_height_threshold_bonus(
   return (height >= threshold).to(height.dtype)
 
 
+def object_height_above_bonus(
+  env: ManagerBasedRlEnv,
+  object_name: str,
+  threshold: float,
+) -> torch.Tensor:
+  """Binary pick-101 bonus when an object is strictly above a height."""
+  obj: Entity = env.scene[object_name]
+  height = obj.data.root_link_pos_w[:, 2]
+  return (height > threshold).to(height.dtype)
+
+
 def grasped_lift_height_reward(
   env: ManagerBasedRlEnv,
   sensor_name: str,
@@ -174,6 +200,35 @@ def grasped_lift_height_reward(
     target_height=target_height,
   )
   return grasped * lift
+
+
+def pick101_grasped_lift_progress_reward(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  sensor_name: str,
+  object_name: str,
+  min_height: float = 0.015,
+  force_threshold: float = 1.0e-4,
+  closed_entity_name: str | None = None,
+  closed_joint_name: str = "gripper",
+  closed_threshold: float | None = None,
+) -> torch.Tensor:
+  """ggand0/pick-101 v11 continuous lift progress while grasping.
+
+  Mirrors ``max(0, cube_z - 0.015) / (env.lift_height - 0.015)`` from
+  ``LiftCubeCartesianEnv.reward_v11``. The value is intentionally not capped
+  above 1.0, matching the reference implementation.
+  """
+  closed = _joint_below_threshold(
+    env, closed_entity_name, closed_joint_name, closed_threshold
+  )
+  grasped = (_two_jaw_contact(env.scene[sensor_name], force_threshold) & closed).float()
+  obj: Entity = env.scene[object_name]
+  command = cast(LiftingCommand, env.command_manager.get_term(command_name))
+  height = obj.data.root_link_pos_w[:, 2]
+  denom = max(command.cfg.lift_success_height - min_height, 1.0e-6)
+  lift_progress = ((height - min_height).clamp_min(0.0)) / denom
+  return grasped * lift_progress
 
 
 def grasp_drop_penalty(
@@ -204,6 +259,21 @@ def object_below_height_penalty(
   obj: Entity = env.scene[object_name]
   height = obj.data.root_link_pos_w[:, 2]
   return ((min_height - height).clamp_min(0.0) / max(margin, 1.0e-6)).square()
+
+
+def pick101_push_down_penalty(
+  env: ManagerBasedRlEnv,
+  object_name: str,
+  min_height: float = 0.01,
+  scale: float = 50.0,
+) -> torch.Tensor:
+  """ggand0/pick-101 v11 push-down penalty magnitude.
+
+  The reference subtracts ``(0.01 - cube_z) * 50`` only below 1 cm.
+  """
+  obj: Entity = env.scene[object_name]
+  height = obj.data.root_link_pos_w[:, 2]
+  return (min_height - height).clamp_min(0.0) * scale
 
 
 def multi_cube_staged_position_reward(
@@ -282,7 +352,7 @@ def conditional_action_rate_l2(
   """
   obj: Entity = env.scene[object_name]
   height = obj.data.root_link_pos_w[:, 2]
-  gate = (height >= min_height).to(height.dtype)
+  gate = (height > min_height).to(height.dtype)
   action = env.action_manager.action
   prev_action = env.action_manager.prev_action
   delta_sq = (action - prev_action).square().sum(dim=-1)

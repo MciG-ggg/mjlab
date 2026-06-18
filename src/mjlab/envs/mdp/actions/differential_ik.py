@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -49,6 +50,16 @@ class DifferentialIKActionCfg(ActionTermCfg):
   use_relative_mode: bool = True
   """If True, actions are deltas applied to the current frame pose.
   If False, actions are absolute targets."""
+
+  integrate_relative_targets: bool = False
+  """If True, relative actions update a persistent target pose.
+
+  This matches Cartesian delta controllers such as pick-101: a zero action
+  keeps tracking the previous target instead of redefining the target as the
+  current (possibly drifting) frame pose every step. When False, relative
+  actions keep the legacy MJLab semantics of being relative to the current
+  frame pose.
+  """
 
   delta_pos_scale: float = 1.0
   """Scaling factor for position components in relative mode.
@@ -100,6 +111,12 @@ class DifferentialIKActionCfg(ActionTermCfg):
   default to their initial (qpos0) value. Only used when
   ``posture_weight > 0``.
   """
+
+  target_position_lower: tuple[float, float, float] | None = None
+  """Optional lower XYZ clamp for desired target positions, in env-local meters."""
+
+  target_position_upper: tuple[float, float, float] | None = None
+  """Optional upper XYZ clamp for desired target positions, in env-local meters."""
 
   def build(self, env: ManagerBasedRlEnv) -> DifferentialIKAction:
     return DifferentialIKAction(self, env)
@@ -162,6 +179,7 @@ class DifferentialIKAction(ActionTerm):
     self._jacp_torch = wp.to_torch(self._jacp_wp)
     self._jacr_torch = wp.to_torch(self._jacr_wp)
     self._point_torch = wp.to_torch(self._point_wp).view(nworld, 3)
+    self.reset_desired_pose_from_current()
 
   @property
   def action_dim(self) -> int:
@@ -171,27 +189,39 @@ class DifferentialIKAction(ActionTerm):
   def raw_action(self) -> torch.Tensor:
     return self._raw_actions
 
+  @property
+  def desired_position(self) -> torch.Tensor:
+    """Desired frame position in world coordinates."""
+    return self._desired_pos
+
   def process_actions(self, actions: torch.Tensor) -> None:
     self._raw_actions[:] = actions
 
     frame_pos, frame_quat = self._get_frame_pose()
     if self._action_dim == 3:
       if self.cfg.use_relative_mode:
-        self._desired_pos[:] = frame_pos + actions * self.cfg.delta_pos_scale
+        base_pos = self._desired_pos if self.cfg.integrate_relative_targets else frame_pos
+        self._desired_pos[:] = base_pos + actions * self.cfg.delta_pos_scale
       else:
         self._desired_pos[:] = actions
-      self._desired_quat[:] = frame_quat
+      if not self.cfg.integrate_relative_targets or not self.cfg.use_relative_mode:
+        self._desired_quat[:] = frame_quat
+      self._clamp_desired_position()
     elif self._action_dim == 6:
       delta = actions.clone()
       delta[:, :3] *= self.cfg.delta_pos_scale
       delta[:, 3:] *= self.cfg.delta_ori_scale
-      target_pos, target_quat = apply_delta_pose(frame_pos, frame_quat, delta)
+      base_pos = self._desired_pos if self.cfg.integrate_relative_targets else frame_pos
+      base_quat = self._desired_quat if self.cfg.integrate_relative_targets else frame_quat
+      target_pos, target_quat = apply_delta_pose(base_pos, base_quat, delta)
       self._desired_pos[:] = target_pos
       self._desired_quat[:] = target_quat
+      self._clamp_desired_position()
     else:
       assert self._action_dim == 7
       self._desired_pos[:] = actions[:, :3]
       self._desired_quat[:] = actions[:, 3:7]
+      self._clamp_desired_position()
 
   def compute_dq(self) -> torch.Tensor:
     """Run one DLS IK step and return joint displacement.
@@ -254,15 +284,82 @@ class DifferentialIKAction(ActionTerm):
     q_target = q_current + dq
     self._entity.set_joint_position_target(q_target, joint_ids=self._joint_ids)
 
+  def set_posture_target(
+    self,
+    joint_targets: Mapping[str, float],
+    env_ids: torch.Tensor | slice | None = None,
+  ) -> None:
+    """Override posture regularization targets for selected controlled joints.
+
+    Curriculum resets may intentionally start the robot away from the XML
+    default pose. If posture regularization keeps pulling the IK null-space
+    back to the default, a zero Cartesian action can drag a pre-grasped cube out
+    of the gripper. This method lets reset code align the IK posture target with
+    the typed reset posture while preserving the normal task-space controller.
+    """
+    if not joint_targets:
+      return
+    if env_ids is None:
+      env_ids = slice(None)
+    controlled_joint_names = [
+      self._entity.joint_names[int(joint_id)]
+      for joint_id in self._joint_ids.detach().cpu().tolist()
+    ]
+    for joint_name, target in joint_targets.items():
+      if joint_name not in controlled_joint_names:
+        continue
+      local_id = controlled_joint_names.index(joint_name)
+      self._posture_target[env_ids, local_id] = target
+
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
     self._raw_actions[env_ids] = 0.0
-    self._desired_pos[env_ids] = 0.0
-    self._desired_quat[env_ids] = 0.0
-    self._desired_quat[env_ids, 0] = 1.0
+    self.reset_desired_pose_from_current(env_ids)
+
+  def reset_desired_pose_from_current(
+    self,
+    env_ids: torch.Tensor | slice | None = None,
+  ) -> None:
+    """Initialize persistent IK targets from the current frame pose."""
+    if env_ids is None:
+      env_ids = slice(None)
+    frame_pos, frame_quat = self._get_frame_pose()
+    self._desired_pos[env_ids] = frame_pos[env_ids]
+    self._desired_quat[env_ids] = frame_quat[env_ids]
+    self._clamp_desired_position(env_ids)
 
   # Private
+
+  def _clamp_desired_position(
+    self,
+    env_ids: torch.Tensor | slice | None = None,
+  ) -> None:
+    if (
+      self.cfg.target_position_lower is None
+      and self.cfg.target_position_upper is None
+    ):
+      return
+    if env_ids is None:
+      env_ids = slice(None)
+
+    desired = self._desired_pos[env_ids]
+    origins = self._env.scene.env_origins[env_ids]
+    if self.cfg.target_position_lower is not None:
+      lower = torch.tensor(
+        self.cfg.target_position_lower,
+        device=self.device,
+        dtype=desired.dtype,
+      )
+      desired = torch.maximum(desired, origins + lower)
+    if self.cfg.target_position_upper is not None:
+      upper = torch.tensor(
+        self.cfg.target_position_upper,
+        device=self.device,
+        dtype=desired.dtype,
+      )
+      desired = torch.minimum(desired, origins + upper)
+    self._desired_pos[env_ids] = desired
 
   def _resolve_frame(self, frame_name: str) -> None:
     """Resolve the frame element to its global ID and parent body ID."""

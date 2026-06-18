@@ -1,11 +1,16 @@
 """Tests for reward_curriculum and termination_curriculum."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from mjlab.envs.mdp.curriculums import reward_curriculum, termination_curriculum
+from mjlab.envs.mdp.curriculums import (
+  command_curriculum,
+  reward_curriculum,
+  termination_curriculum,
+)
 from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
@@ -53,6 +58,15 @@ def _build_termination(env, termination_name, stages):
   return instance(env, env_ids=torch.tensor([0, 1]), **params)
 
 
+def _build_command(env, command_name, stages, *, step_unit: str | None = None):
+  params = {"command_name": command_name, "stages": stages}
+  if step_unit is not None:
+    params["step_unit"] = step_unit
+  cfg = CurriculumTermCfg(func=command_curriculum, params=params)
+  instance = command_curriculum(cfg, env)
+  return instance(env, env_ids=torch.tensor([0, 1]), **params)
+
+
 def _make_reward_env(step_counter, reward_cfg):
   env = Mock()
   env.common_step_counter = step_counter
@@ -65,6 +79,25 @@ def _make_termination_env(step_counter, term_cfg):
   env.common_step_counter = step_counter
   env.termination_manager.get_term_cfg.return_value = term_cfg
   return env
+
+
+def _make_command_env(step_counter, command_cfg, *, num_envs: int = 1):
+  env = Mock()
+  env.common_step_counter = step_counter
+  env.num_envs = num_envs
+  env.command_manager.cfg = {"lift": command_cfg}
+  return env
+
+
+def _make_command_cfg(*, pinned: bool = False):
+  return SimpleNamespace(
+    curriculum_stage_name="stage1_lift_hold",
+    pin_curriculum_stage=pinned,
+    difficulty="dynamic",
+    resampling_time_range=(10.0, 10.0),
+    object_pose_range=SimpleNamespace(x=(0.1, 0.2)),
+    target_position_range=SimpleNamespace(z=(0.14, 0.20)),
+  )
 
 
 # Reward: weight
@@ -273,3 +306,65 @@ def test_termination_log_keys():
   assert "threshold" in result
   assert result["threshold"].item() == pytest.approx(500.0)
   assert "weight" not in result  # No weight for termination.
+
+
+# Command: explicit stage pinning
+
+
+def test_command_curriculum_applies_when_not_pinned():
+  cc = _make_command_cfg()
+  env = _make_command_env(200, cc)
+  result = _build_command(
+    env,
+    "lift",
+    [
+      {"step": 0, "curriculum_stage_name": "stage1_lift_hold"},
+      {
+        "step": 100,
+        "curriculum_stage_name": "stage2_held_table",
+        "difficulty": "dynamic",
+        "resampling_time_range": (8.0, 10.0),
+      },
+    ],
+  )
+  assert cc.curriculum_stage_name == "stage2_held_table"
+  assert cc.resampling_time_range == (8.0, 10.0)
+  assert result["stage"].item() == 1
+  assert result["step"].item() == 200
+
+
+def test_command_curriculum_can_use_aggregate_env_steps():
+  cc = _make_command_cfg()
+  env = _make_command_env(50, cc, num_envs=4096)
+  result = _build_command(
+    env,
+    "lift",
+    [
+      {"step": 0, "curriculum_stage_name": "stage1_lift_hold"},
+      {"step": 200_000, "curriculum_stage_name": "stage2_held_table"},
+    ],
+    step_unit="aggregate_env_steps",
+  )
+  assert cc.curriculum_stage_name == "stage2_held_table"
+  assert result["step"].item() == 204_800
+
+
+def test_command_curriculum_respects_explicit_stage_pin():
+  cc = _make_command_cfg(pinned=True)
+  env = _make_command_env(200, cc)
+  result = _build_command(
+    env,
+    "lift",
+    [
+      {"step": 0, "curriculum_stage_name": "stage1_lift_hold"},
+      {
+        "step": 100,
+        "curriculum_stage_name": "stage2_held_table",
+        "difficulty": "dynamic",
+        "resampling_time_range": (8.0, 10.0),
+      },
+    ],
+  )
+  assert cc.curriculum_stage_name == "stage1_lift_hold"
+  assert cc.resampling_time_range == (10.0, 10.0)
+  assert result["pinned"].item() is True

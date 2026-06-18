@@ -1,5 +1,7 @@
 """SO-101 manipulation environment configurations."""
 
+import mujoco
+
 from mjlab.asset_zoo.robots import get_so101_robot_cfg
 from mjlab.entity import EntityCfg
 from mjlab.envs import ManagerBasedRlEnvCfg
@@ -12,7 +14,6 @@ from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.tasks.manipulation import mdp as manipulation_mdp
-from mjlab.tasks.manipulation.config.yam.env_cfgs import get_cube_spec
 from mjlab.tasks.manipulation.lift_cube_env_cfg import make_lift_cube_env_cfg
 from mjlab.tasks.manipulation.mdp import LiftCurriculumStageCfg, LiftingCommandCfg
 
@@ -31,6 +32,33 @@ SO101_GRIPPER_PINCH = 0.10
 SO101_GRIPPER_OPEN = 1.74533
 SO101_GRIPPER_OPEN_SCALE = SO101_GRIPPER_OPEN - SO101_GRIPPER_CLOSED
 SO101_GRIPPER_GRASPED_THRESHOLD = 0.75
+SO101_LIFT_SUCCESS_HOLD_STEPS = 150
+SO101_STAGE1_RESET_GRIPPER_TARGET = 0.25
+SO101_STAGE2_RESET_GRIPPER_TARGET = 0.25
+
+
+def get_so101_cube_spec(
+  cube_half_size: float = 0.015,
+  mass: float = 0.03,
+  rgba: tuple[float, float, float, float] = (0.8, 0.2, 0.2, 1.0),
+) -> mujoco.MjSpec:
+  """Return the SO-101 cube spec aligned with ggand0/pick-101.
+
+  MuJoCo box ``size`` is a half-extent, so ``0.015`` is a 3 cm cube. Keep this
+  local to SO-101 so YAM remains on its existing cube geometry.
+  """
+  spec = mujoco.MjSpec()
+  body = spec.worldbody.add_body(name="cube")
+  body.add_freejoint(name="cube_joint")
+  body.add_geom(
+    name="cube_geom",
+    type=mujoco.mjtGeom.mjGEOM_BOX,
+    size=(cube_half_size,) * 3,
+    mass=mass,
+    friction=(0.5, 0.05, 0.001),
+    rgba=rgba,
+  )
+  return spec
 
 SO101_STAGE1_LIFT_HOLD = LiftCurriculumStageCfg(
   stage_id=1,
@@ -41,11 +69,15 @@ SO101_STAGE1_LIFT_HOLD = LiftCurriculumStageCfg(
     "the closed grasp stable."
   ),
   reset_robot_joint_pos={},
-  reset_gripper_target=SO101_GRIPPER_PINCH,
+  # Offline vectorized reset sweep found that a pick-101-style partially
+  # closed reset grasp is stable, while teleporting the 3 cm cube into the XML
+  # closed stop causes interpenetration impulses. Lock this reset grasp action
+  # for stage 1 instead of forcing the fully closed joint limit.
+  reset_gripper_target=SO101_STAGE1_RESET_GRIPPER_TARGET,
   reset_object_source="geom_midpoint",
   reset_anchor_entity_name="robot",
   reset_object_geom_names=("fixed_jaw_pad", "moving_jaw_pad"),
-  reset_object_offset=(-0.02, 0.0, 0.006),
+  reset_object_offset=(-0.01, 0.0, 0.012),
   reset_object_position_noise=(0.0, 0.0, 0.0),
   reset_object_yaw_range=(0.0, 0.0),
   object_pose_range={
@@ -60,7 +92,7 @@ SO101_STAGE1_LIFT_HOLD = LiftCurriculumStageCfg(
     "z": (0.14, 0.20),
   },
   lift_success_height=0.08,
-  lift_success_hold_steps=10,
+  lift_success_hold_steps=SO101_LIFT_SUCCESS_HOLD_STEPS,
   expect_reset_gripper_closed=True,
   expect_reset_two_jaw_contact=True,
   expect_reset_below_success_height=False,
@@ -75,19 +107,21 @@ SO101_STAGE2_HELD_TABLE = LiftCurriculumStageCfg(
     "held with the same lift/hold success semantics."
   ),
   reset_robot_joint_pos={
-    "shoulder_lift": -0.30,
-    "elbow_flex": 1.15,
-    "wrist_flex": -0.45,
+    "shoulder_lift": -0.80,
+    "elbow_flex": 1.40,
+    "wrist_flex": 0.30,
     "wrist_roll": 0.0,
   },
-  reset_gripper_target=SO101_GRIPPER_CLOSED,
+  # Stage-2 is also a grasp bootstrap: lock the same stored reset grasp action
+  # concept from pick-101, not the XML closed stop.
+  reset_gripper_target=SO101_STAGE2_RESET_GRIPPER_TARGET,
   reset_object_source="geom_midpoint",
   reset_anchor_entity_name="robot",
   reset_object_geom_names=("fixed_jaw_pad", "moving_jaw_pad"),
-  # Tuned against the runtime regression: the reset cube height is about
-  # 7.9 cm (below success), with two-pad contact and closed gripper. The
-  # controller/physics then must carry it across z>=0.08 for ten hold steps.
-  reset_object_offset=(0.004, 0.004, 0.008),
+  # Tuned against the runtime regression and pick-101's stage-2 contract: the
+  # cube starts held in the gripper at table level (~3 cm), not merely just
+  # below the 8 cm success gate.
+  reset_object_offset=(-0.005, 0.0, 0.006),
   reset_object_position_noise=(0.0, 0.0, 0.0),
   reset_object_yaw_range=(0.0, 0.0),
   object_pose_range={
@@ -102,7 +136,7 @@ SO101_STAGE2_HELD_TABLE = LiftCurriculumStageCfg(
     "z": (0.14, 0.24),
   },
   lift_success_height=0.08,
-  lift_success_hold_steps=10,
+  lift_success_hold_steps=SO101_LIFT_SUCCESS_HOLD_STEPS,
   expect_reset_gripper_closed=True,
   expect_reset_two_jaw_contact=True,
   expect_reset_below_success_height=True,
@@ -121,11 +155,16 @@ SO101_STAGE3_NEAR_CUBE = LiftCurriculumStageCfg(
     "wrist_roll": 1.5708,
   },
   reset_gripper_target=SO101_GRIPPER_OPEN,
-  reset_object_source="range",
+  # Use the fingertip TCP as the reset anchor and offset the table cube into
+  # the asymmetric SO-101 top-down grasp corridor. This mirrors pick-101's
+  # "target gripperframe, not the rear graspframe" lesson while keeping this
+  # stage diagnosable as open-gripper -> close -> lift/hold.
+  reset_object_source="site",
   reset_anchor_entity_name="robot",
   reset_object_geom_names=(),
-  reset_object_offset=(0.0, 0.0, 0.0),
-  reset_object_position_noise=(0.0, 0.0, 0.0),
+  reset_object_site_name="gripperframe",
+  reset_object_offset=(0.02, 0.0, -0.014),
+  reset_object_position_noise=(0.02, 0.02, 0.0),
   reset_object_yaw_range=(0.0, 0.0),
   object_pose_range={
     # Top-down table cube under the open jaws. The y offset accounts for the
@@ -141,7 +180,7 @@ SO101_STAGE3_NEAR_CUBE = LiftCurriculumStageCfg(
     "z": (0.14, 0.24),
   },
   lift_success_height=0.08,
-  lift_success_hold_steps=10,
+  lift_success_hold_steps=SO101_LIFT_SUCCESS_HOLD_STEPS,
   expect_reset_gripper_closed=False,
   expect_reset_two_jaw_contact=False,
   expect_reset_below_success_height=True,
@@ -188,14 +227,14 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
   Action space is task-space, mirroring the V11 pick-101 SAC recipe
   (ggando 2026-01-02): a 3D ``DifferentialIKAction`` on the
-  ``grasp_site`` for the 5 arm joints, plus a 1D ``JointPositionAction``
-  for the gripper, total action_dim 4.
+  ``gripperframe`` fingertip/TCP site for the 5 arm joints, plus a 1D
+  ``JointPositionAction`` for the gripper, total action_dim 4.
   """
   cfg = make_lift_cube_env_cfg()
 
   cfg.scene.entities = {
     "robot": get_so101_robot_cfg(),
-    "cube": EntityCfg(spec_fn=get_cube_spec),
+    "cube": EntityCfg(spec_fn=get_so101_cube_spec),
   }
 
   # --- Action space: 3D IK + 1D gripper ----------------------------------
@@ -204,10 +243,13 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     entity_name="robot",
     actuator_names=SO101_ARM_JOINT_NAMES,
     frame_type="site",
-    frame_name="grasp_site",
+    frame_name="gripperframe",
     use_relative_mode=True,
+    integrate_relative_targets=True,
     delta_pos_scale=0.02,  # 1.0 policy output unit == 2 cm of EE motion
     delta_ori_scale=0.0,  # position-only — orientation is task-irrelevant
+    target_position_lower=(0.10, -0.30, 0.01),
+    target_position_upper=(0.50, 0.30, 0.40),
     position_weight=1.0,
     orientation_weight=0.0,
     damping=0.05,
@@ -235,7 +277,7 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   )
 
   cfg.observations["actor"].terms["ee_to_cube"].params["asset_cfg"].site_names = (
-    "grasp_site",
+    "gripperframe",
   )
 
   jaw_geoms = r"(fixed_jaw|moving_jaw)(_collision|_pad)"
@@ -254,23 +296,39 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   )
   cfg.scene.sensors = (cfg.scene.sensors or ()) + (gripper_cube_contact_cfg,)
 
-  # --- V11 reward (ggando pick-101, 2026-01-02) --------------------------
-  # Replace the base lift-cube reward set with the V11 chain:
-  #   reach (Gaussian on EE→cube, with target as weak diagnostic shaping)
-  #   + grasp bonus + drop penalty + push-down penalty
-  #   + lift-while-grasped + binary lift + target-height bonus
-  #   + conditional action rate penalty + escalating hold/success bonus
+  # --- V11 reward (ggand0/pick-101 state-based SAC) + SO-101 hold stabilizer
+  # Replace the base lift-cube reward set with the reference V11 chain:
+  #   reach = 1 - tanh(10 * ||gripperframe - cube||)
+  #   + push-down penalty + drop penalty
+  #   + grasp bonus + continuous lift while grasped
+  #   + binary lift + target-height bonus
+  #   + conditional action-rate penalty + success bonus.
+  #
+  # The physical SO-101 fork showed a late-SAC failure mode where a policy that
+  # initially lifted high and held the cube degraded into low/loose holds after
+  # continued off-policy updates. Add one dense, success-aligned stabilizer:
+  # ``hold_bonus`` grows with the same consecutive hold counter used by the
+  # success condition, so dropping the cube or dipping below z>=0.08 resets the
+  # bonus immediately instead of letting the agent collect low-height reward.
   cfg.rewards = {
     "reach": RewardTermCfg(
-      func=manipulation_mdp.staged_position_reward,
+      func=manipulation_mdp.pick101_reach_reward,
       weight=1.0,
       params={
-        "command_name": "lift_height",
         "object_name": "cube",
-        "reaching_std": 0.20,
-        "bringing_std": 0.30,
-        "asset_cfg": SceneEntityCfg("robot", site_names=("grasp_site",)),
+        "asset_cfg": SceneEntityCfg("robot", site_names=("gripperframe",)),
+        "scale": 10.0,
       },
+    ),
+    "push_down": RewardTermCfg(
+      func=manipulation_mdp.pick101_push_down_penalty,
+      weight=-1.0,
+      params={"object_name": "cube", "min_height": 0.01, "scale": 50.0},
+    ),
+    "drop": RewardTermCfg(
+      func=manipulation_mdp.grasp_drop_penalty,
+      weight=-2.0,  # V11 drop_penalty when a previously stable grasp is lost
+      params={"command_name": "lift_height"},
     ),
     "grasp": RewardTermCfg(
       func=manipulation_mdp.gripper_object_contact_reward,
@@ -284,24 +342,14 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "closed_threshold": SO101_GRIPPER_GRASPED_THRESHOLD,
       },
     ),
-    "push_down": RewardTermCfg(
-      func=manipulation_mdp.object_below_height_penalty,
-      weight=-1.0,
-      params={"object_name": "cube", "min_height": 0.018, "margin": 0.02},
-    ),
-    "drop": RewardTermCfg(
-      func=manipulation_mdp.grasp_drop_penalty,
-      weight=-2.0,  # V11 drop_penalty when a previously stable grasp is lost
-      params={"command_name": "lift_height"},
-    ),
     "lift_while_grasped": RewardTermCfg(
-      func=manipulation_mdp.grasped_lift_height_reward,
+      func=manipulation_mdp.pick101_grasped_lift_progress_reward,
       weight=2.0,  # V11 continuous_lift = lift_progress * 2.0
       params={
+        "command_name": "lift_height",
         "sensor_name": "gripper_cube_contact",
         "object_name": "cube",
-        "min_height": 0.02,
-        "target_height": 0.16,
+        "min_height": 0.015,
         "force_threshold": 1.0e-4,
         "closed_entity_name": "robot",
         "closed_joint_name": "gripper",
@@ -309,12 +357,12 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       },
     ),
     "binary_lift": RewardTermCfg(
-      func=manipulation_mdp.object_height_threshold_bonus,
+      func=manipulation_mdp.object_height_above_bonus,
       weight=1.0,  # V11 binary_lift bonus at tabletop clearance
       params={"object_name": "cube", "threshold": 0.02},
     ),
     "target_height": RewardTermCfg(
-      func=manipulation_mdp.object_height_threshold_bonus,
+      func=manipulation_mdp.object_height_above_bonus,
       weight=1.0,  # V11 target bonus = +1.0
       params={"object_name": "cube", "threshold": 0.08},
     ),
@@ -323,7 +371,7 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       weight=1.0,
       params={
         "object_name": "cube",
-        "min_height": 0.06,
+        "min_height": 0.08,
         "coefficient": 0.01,
       },
     ),
@@ -334,8 +382,8 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "command_name": "lift_height",
         "object_name": "cube",
         "target_height": 0.08,
-        "hold_steps": 10,
-        "per_step_bonus": 0.5,
+        "hold_steps": SO101_LIFT_SUCCESS_HOLD_STEPS,
+        "per_step_bonus": 0.02,
       },
     ),
     "success_bonus": RewardTermCfg(
@@ -343,10 +391,6 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       weight=10.0,
       params={"command_name": "lift_height"},
     ),
-    # Safety terms carried over from the base lift-cube cfg.
-    "joint_pos_limits": cfg.rewards["joint_pos_limits"],
-    "joint_vel_hinge": cfg.rewards["joint_vel_hinge"],
-    "termination_penalty": cfg.rewards["termination_penalty"],
   }
 
   assert cfg.scene.sensors is not None
@@ -374,7 +418,7 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   # diagnostics and later place-stage curriculum work.
   lift_height.success_mode = "lift_hold"
   lift_height.lift_success_height = 0.08
-  lift_height.lift_success_hold_steps = 10
+  lift_height.lift_success_hold_steps = SO101_LIFT_SUCCESS_HOLD_STEPS
   lift_height.success_contact_sensor_name = "gripper_cube_contact"
   lift_height.success_requires_both_jaws = True
   lift_height.success_force_threshold = 1.0e-4
@@ -387,10 +431,19 @@ def so101_pick_cube_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   # --env.commands.lift-height.curriculum-stage-name.
   _apply_so101_lift_stage_to_command(lift_height, SO101_STAGE1_LIFT_HOLD)
 
+  # The base lift-cube cfg also carries reward-weight curricula for reward
+  # terms that the strict pick-101 V11 chain intentionally removes (for
+  # example joint_vel_hinge). Replace, don't merge, so training env
+  # construction never references inactive reward terms.
+  cfg.curriculum = {}
   cfg.curriculum["task_difficulty"] = CurriculumTermCfg(
     func=manipulation_mdp.command_curriculum,
     params={
       "command_name": "lift_height",
+      # SAC counts total transitions as vector_steps * num_envs. Use the same
+      # aggregate-timestep unit here so 200k/600k means SB3 timesteps, not
+      # 200k/600k full 4096-env vector steps.
+      "step_unit": "aggregate_env_steps",
       "stages": [
         {
           "step": 0,

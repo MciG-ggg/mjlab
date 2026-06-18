@@ -160,10 +160,10 @@ class LiftingCommand(CommandTerm):
     drop_contact = self._prev_success_contact & ~success_contact
     lift_hold_step = at_lift_success_height & success_contact
 
-    # V19: increment hold streak while at/above the lift target and, when
-    # configured, still in two-sided jaw contact. Reset to zero the moment
-    # either requirement drops. This makes SO-101 stage 1 success match
-    # ggando/pick-101: grasp + lift + hold, not 3D target placement.
+    # Increment the pick-101 lift streak while at/above the lift target and,
+    # when configured, still in two-sided jaw contact. Reset to zero the
+    # moment either requirement drops. This makes SO-101 stage success match
+    # ggand0/pick-101: grasp + lift + 150-step hold, not 3D target placement.
     self.hold_count = torch.where(
       lift_hold_step,
       self.hold_count + 1.0,
@@ -197,13 +197,14 @@ class LiftingCommand(CommandTerm):
 
   def _success_contact(self) -> torch.Tensor:
     if self.cfg.success_contact_sensor_name is None:
-      return torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
-    sensor: ContactSensor = self._env.scene[self.cfg.success_contact_sensor_name]
-    contact = _contact_found(sensor, self.cfg.success_force_threshold)
-    if self.cfg.success_requires_both_jaws:
-      contact_found = _two_jaw_contact(contact, sensor.primary_names)
+      contact_found = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
     else:
-      contact_found = contact.any(dim=-1)
+      sensor: ContactSensor = self._env.scene[self.cfg.success_contact_sensor_name]
+      contact = _contact_found(sensor, self.cfg.success_force_threshold)
+      if self.cfg.success_requires_both_jaws:
+        contact_found = _two_jaw_contact(contact, sensor.primary_names)
+      else:
+        contact_found = contact.any(dim=-1)
     return contact_found & self._success_gripper_closed()
 
   def _success_gripper_closed(self) -> torch.Tensor:
@@ -253,6 +254,7 @@ class LiftingCommand(CommandTerm):
       self._env.scene.write_data_to_sim()
       self._env.sim.forward()
       self._env.scene.update(dt=0.0)
+      self._sync_action_posture_targets(env_ids)
 
     # Reset object to new position.
     if self.cfg.reset_object_source != "range":
@@ -277,6 +279,12 @@ class LiftingCommand(CommandTerm):
 
       self.object.write_root_link_pose_to_sim(pose, env_ids=env_ids)
       self.object.write_root_link_velocity_to_sim(velocity, env_ids=env_ids)
+
+    # Refresh entity buffers after the reset pose write so contact sensors and
+    # immediate post-reset observations see the staged already-grasped state.
+    self._env.scene.write_data_to_sim()
+    self._env.sim.forward()
+    self._env.scene.update(dt=0.0)
 
   def _update_command(self) -> None:
     pass
@@ -426,6 +434,45 @@ class LiftingCommand(CommandTerm):
     joint_vel[:, joint_ids] = 0.0
     anchor.write_joint_state_to_sim(joint_pos, joint_vel, env_ids=env_ids)
     anchor.set_joint_position_target(joint_pos, env_ids=env_ids)
+
+  def _sync_action_posture_targets(self, env_ids: torch.Tensor) -> None:
+    """Align IK posture regularization with the active reset posture.
+
+    SO-101 stage 2/3 resets intentionally start away from the XML default
+    posture. Without this sync, a zero Cartesian action can still move the arm
+    through the IK null-space toward the default posture and disturb the reset
+    grasp before the policy has acted.
+    """
+    if self.cfg.reset_anchor_entity_name is None or not self.cfg.reset_anchor_joint_pos:
+      return
+    action_manager = getattr(self._env, "action_manager", None)
+    if action_manager is None:
+      return
+    stage = None
+    if self.cfg.curriculum_stage_name:
+      try:
+        stage = self._find_curriculum_stage(self.cfg.curriculum_stage_name)
+      except ValueError:
+        stage = None
+    lock_gripper = bool(stage.expect_reset_gripper_closed) if stage else False
+    for action_name in action_manager.active_terms:
+      action_term = action_manager.get_term(action_name)
+      action_cfg = getattr(action_term, "cfg", None)
+      if getattr(action_cfg, "entity_name", None) != self.cfg.reset_anchor_entity_name:
+        continue
+      set_posture_target = getattr(action_term, "set_posture_target", None)
+      if callable(set_posture_target):
+        set_posture_target(self.cfg.reset_anchor_joint_pos, env_ids=env_ids)
+      reset_desired_pose = getattr(action_term, "reset_desired_pose_from_current", None)
+      if callable(reset_desired_pose):
+        reset_desired_pose(env_ids=env_ids)
+      set_fixed_position_target = getattr(action_term, "set_fixed_position_target", None)
+      if callable(set_fixed_position_target) and "gripper" in self.cfg.reset_anchor_joint_pos:
+        set_fixed_position_target(
+          {"gripper": self.cfg.reset_anchor_joint_pos["gripper"]},
+          env_ids=env_ids,
+          enabled=lock_gripper,
+        )
 
   def _debug_vis_impl(self, visualizer: DebugVisualizer) -> None:
     env_indices = visualizer.get_env_indices(self.num_envs)
@@ -624,6 +671,7 @@ class LiftingCommandCfg(CommandTermCfg):
   reset_object_position_noise: tuple[float, float, float] = (0.0, 0.0, 0.0)
   reset_object_yaw_range: tuple[float, float] = (0.0, 0.0)
   curriculum_stage_name: str = ""
+  pin_curriculum_stage: bool = False
   curriculum_stages: tuple[LiftCurriculumStageCfg, ...] = ()
 
   @dataclass

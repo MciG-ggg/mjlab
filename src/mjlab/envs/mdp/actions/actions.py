@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -59,6 +60,8 @@ class BaseAction(ActionTerm):
 
     self._raw_actions = torch.zeros(self.num_envs, self.action_dim, device=self.device)
     self._processed_actions = torch.zeros_like(self._raw_actions)
+    self._fixed_target_mask = torch.zeros_like(self._raw_actions, dtype=torch.bool)
+    self._fixed_targets = torch.zeros_like(self._raw_actions)
 
     if isinstance(cfg.scale, (float, int)):
       self._scale = float(cfg.scale)
@@ -161,10 +164,43 @@ class BaseAction(ActionTerm):
         min=self._clip[:, :, 0],
         max=self._clip[:, :, 1],
       )
+    if self._fixed_target_mask.any():
+      self._processed_actions = torch.where(
+        self._fixed_target_mask,
+        self._fixed_targets,
+        self._processed_actions,
+      )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     """Reset raw actions to zero for specified environments."""
     self._raw_actions[env_ids] = 0.0
+
+  def set_fixed_position_target(
+    self,
+    joint_targets: Mapping[str, float],
+    env_ids: torch.Tensor | slice | None = None,
+    *,
+    enabled: bool = True,
+  ) -> None:
+    """Force selected controlled joint-position targets, ignoring policy input.
+
+    Curriculum resets sometimes start from a hand-constructed grasp that must
+    remain mechanically fixed during the bootstrap stage. This mirrors
+    pick-101's stage-1/2 lift setup where the policy still has a 4D action
+    space, but the gripper channel is held at the reset grasp action until the
+    open-gripper stages re-enable it.
+    """
+    if env_ids is None:
+      env_ids = slice(None)
+    for joint_name, target in joint_targets.items():
+      if joint_name not in self._target_names:
+        continue
+      local_id = self._target_names.index(joint_name)
+      if enabled:
+        self._fixed_targets[env_ids, local_id] = target
+        self._fixed_target_mask[env_ids, local_id] = True
+      else:
+        self._fixed_target_mask[env_ids, local_id] = False
 
 
 ##
